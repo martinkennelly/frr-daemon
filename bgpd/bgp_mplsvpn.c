@@ -4001,6 +4001,70 @@ void vpn_leak_postchange_all(void)
 	}
 }
 
+/*
+ * Re-leak only the VRF whose kernel state changed, plus the VRFs that
+ * import it.  vpn_leak_postchange_all() walks every VRF and the whole VPN
+ * RIB on each call, which makes bringing up N VRFs O(N^3).  A VRF state
+ * change only affects that VRF's exported routes and its importers.
+ */
+void vpn_leak_postchange_vrf(struct bgp *bgp)
+{
+	struct listnode *next;
+	struct bgp *to_bgp;
+	struct bgp *bgp_default = bgp_get_default();
+	const char *export_name;
+	afi_t afi;
+
+	if (!bgp_default)
+		return;
+
+	/*
+	 * Keep the original full re-leak for the default instance and
+	 * auto-created VRFs.  vpn_leak_postchange_all() intentionally skips
+	 * both, and its behaviour for those events is unchanged.
+	 */
+	if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT ||
+	    CHECK_FLAG(bgp->vrf_flags, BGP_VRF_AUTO)) {
+		vpn_leak_postchange_all();
+		return;
+	}
+
+	export_name = bgp->name ? bgp->name : VRF_DEFAULT_NAME;
+
+	for (afi = 0; afi < AFI_MAX; ++afi) {
+		struct listnode *node;
+		char *vname;
+
+		if (afi != AFI_IP && afi != AFI_IP6)
+			continue;
+
+		vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, afi, bgp_default,
+				    bgp);
+
+		for (ALL_LIST_ELEMENTS(bm->bgp, next, node, to_bgp)) {
+			struct listnode *inode;
+
+			if (to_bgp == bgp)
+				continue;
+			if (to_bgp->inst_type != BGP_INSTANCE_TYPE_VRF)
+				continue;
+			if (CHECK_FLAG(to_bgp->vrf_flags, BGP_VRF_AUTO))
+				continue;
+
+			for (ALL_LIST_ELEMENTS_RO(
+				     to_bgp->vpn_policy[afi].import_vrf, inode,
+				     vname)) {
+				if (strcmp(vname, export_name) == 0) {
+					vpn_leak_postchange(
+						BGP_VPN_POLICY_DIR_FROMVPN, afi,
+						bgp_default, to_bgp);
+					break;
+				}
+			}
+		}
+	}
+}
+
 /* When a bgp vrf instance is unconfigured, remove its routes
  * from the VPN table and this vrf could be importing routes from other
  * bgp vrf instnaces, unimport them.
