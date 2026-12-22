@@ -4041,6 +4041,15 @@ void vpn_leak_postchange_vrf(struct bgp *bgp)
 		vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, afi, bgp_default,
 				    bgp);
 
+		/*
+		 * The changed VRF may itself import from the VPN RIB (for
+		 * example "import vrf default").  vpn_leak_postchange_all()
+		 * does this for every VRF; do it for the changed VRF too,
+		 * otherwise its own imports are not applied when it comes up.
+		 */
+		vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, afi, bgp_default,
+				    bgp);
+
 		for (ALL_LIST_ELEMENTS(bm->bgp, next, node, to_bgp)) {
 			struct listnode *inode;
 
