@@ -2389,7 +2389,19 @@ if __name__ == "__main__":
             if x == 0:
                 lines_to_add_first_pass = lines_to_add
             else:
-                lines_to_add.extend(lines_to_add_first_pass)
+                pass1_lines_by_context = {}
+                for ctx_keys, line in lines_to_add:
+                    pass1_lines_by_context.setdefault(ctx_keys, set()).add(line)
+
+                # Pass 0 already applied every first-pass add. Re-apply one
+                # only when a different pass-1 add in the same context could
+                # override it; exact duplicates need no second apply.
+                for ctx_keys, line in lines_to_add_first_pass:
+                    if any(
+                        pass1_line != line
+                        for pass1_line in pass1_lines_by_context.get(ctx_keys, set())
+                    ):
+                        lines_to_add.append((ctx_keys, line))
 
             # Only do deletes on the first pass. The reason being if we
             # configure a bgp neighbor via "neighbor swp1 interface" FRR
