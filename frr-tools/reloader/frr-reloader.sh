@@ -2,37 +2,61 @@
 
 set -o pipefail
 
-reload_frr() {
+reload_frr() (
   echo "Caught SIGHUP. Reloading FRR.."
   SECONDS=0
 
+  # Test, apply, and completion status must all describe the same input.
+  local snapshot revision
+  snapshot=$(mktemp "$SHARED_VOLUME/.frr-reload.XXXXXX") || {
+    save_reload_result failure ""
+    return 1
+  }
+  trap 'rm -f "$snapshot"' EXIT
+  if ! cp "$FILE_TO_RELOAD" "$snapshot"; then
+    save_status
+    save_reload_result failure ""
+    return 1
+  fi
+  revision=$(sed -n '1s/^! frr-k8s-input-revision: //p' "$snapshot")
+  if ! [[ $revision =~ ^[[:xdigit:]]{64}$ ]]; then
+    revision=""
+  fi
+
   echo "Checking the configuration file syntax"
-  if ! python3 /usr/lib/frr/frr-reload.py --test --stdout "$FILE_TO_RELOAD" >"$LAST_ERROR_FILE" 2>&1 | sed 's/password.*/password <retracted>/g'; then
+  if ! python3 /usr/lib/frr/frr-reload.py --test --stdout "$snapshot" >"$LAST_ERROR_FILE" 2>&1 | sed 's/password.*/password <retracted>/g'; then
     echo "Syntax error spotted: aborting.. $SECONDS seconds"
     cat "$LAST_ERROR_FILE" | sed 's/password.*/password <retracted>/g'
     save_status
-    save_reload_result failure
+    save_reload_result failure "$revision"
     return
   fi
 
   echo "Applying the configuration file"
-  if ! python3 /usr/lib/frr/frr-reload.py --reload --overwrite --stdout "$FILE_TO_RELOAD" 2>&1 | sed 's/password.*/password <retracted>/g'; then
+  if ! python3 /usr/lib/frr/frr-reload.py --reload --overwrite --stdout "$snapshot" 2>&1 | sed 's/password.*/password <retracted>/g'; then
     echo "Failed to fully apply configuration file $SECONDS seconds"
     save_status
-    save_reload_result failure
+    save_reload_result failure "$revision"
     return
   fi
 
-  save_status
+  if ! save_status; then
+    echo "Failed to publish the running configuration"
+    save_reload_result failure "$revision"
+    return 1
+  fi
   echo "" > "$LAST_ERROR_FILE"
   echo "FRR reloaded successfully! $SECONDS seconds"
-  save_reload_result success
-}
+  save_reload_result success "$revision"
+)
 
 save_reload_result() {
-  local pending_status
+  local pending_status revision_suffix=""
+  if [[ -n $2 ]]; then
+    revision_suffix=" $2"
+  fi
   pending_status=$(mktemp "$SHARED_VOLUME/.reload-status.XXXXXX") || return 1
-  if ! printf '%s %s' "$(date +%s%N)" "$1" > "$pending_status" ||
+  if ! printf '%s %s%s' "$(date +%s%N)" "$1" "$revision_suffix" > "$pending_status" ||
      ! chmod 0644 "$pending_status" || ! mv "$pending_status" "$STATUSFILE"; then
     rm -f "$pending_status"
     return 1
@@ -40,8 +64,13 @@ save_reload_result() {
 }
 
 save_status() {
-  vtysh -c "show running-conf" > /tmp/current.conf
-  cp /tmp/current.conf "$RUNNING_CONFIG"
+  local pending_config
+  pending_config=$(mktemp "$SHARED_VOLUME/.running-config.XXXXXX") || return 1
+  if ! vtysh -c "show running-conf" > "$pending_config" ||
+     ! chmod 0644 "$pending_config" || ! mv "$pending_config" "$RUNNING_CONFIG"; then
+    rm -f "$pending_config"
+    return 1
+  fi
 }
 
 # Every update writes the same file. Keep at most one wakeup queued while
